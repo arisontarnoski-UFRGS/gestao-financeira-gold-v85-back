@@ -1,5 +1,11 @@
 """
-Gestão Financeira Gold API  (v8.4.0)
+Gestão Financeira Gold API  (v8.4.1)
+
+v8.4.1:
+- Blindagem na consulta à SEFAZ/RS contra ConnectionResetError(104) e quedas intermitentes:
+  retentativa automática (até 3x com pausa), cabeçalhos completos de navegador,
+  Connection: close (evita sockets zumbis) e fechamento seguro da sessão HTTP.
+- Resolução de iframe usando a URL final após redirecionamentos da SEFAZ/RS.
 
 v8.4:
 - Cache de memoria_da_planilha protegido com threading.Lock e backoff de 15s em falha.
@@ -31,7 +37,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-VERSAO = "8.4.0"
+VERSAO = "8.4.1"
 log = logging.getLogger("nfce")
 
 # --------------------------------------------------------------------------- #
@@ -50,9 +56,20 @@ DOMINIOS_SEFAZ = tuple(
     if d.strip()
 )
 HEADERS_HTTP = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Upgrade-Insecure-Requests": "1",
+    "Connection": "close",
 }
+SEFAZ_MAX_TENTATIVAS = 3
+SEFAZ_TIMEOUT_S = (10, 20)
+SEFAZ_STATUS_RETENTAR = (429, 500, 502, 503, 504)
 FORMAS_PAGAMENTO = ("À vista", "Crédito")
 MAX_PARCELAS = 24
 MAX_ITENS_NOTA = 500
@@ -444,16 +461,46 @@ def chamar_webhook(metodo: str, url: str, payload: Optional[dict] = None):
     return dados
 
 
-def baixar_soup(sessao: requests.Session, url: str) -> BeautifulSoup:
+def _get_sefaz_com_retentativa(sessao: requests.Session, url: str) -> requests.Response:
+    """Executa GET na SEFAZ/RS com retentativas para contornar ConnectionResetError(104) e quedas pontuais."""
+    ultimo_erro: Optional[Exception] = None
+    for tentativa in range(1, SEFAZ_MAX_TENTATIVAS + 1):
+        try:
+            resp = sessao.get(
+                url,
+                headers=HEADERS_HTTP,
+                timeout=SEFAZ_TIMEOUT_S,
+                allow_redirects=False,
+            )
+            if resp.status_code in SEFAZ_STATUS_RETENTAR and tentativa < SEFAZ_MAX_TENTATIVAS:
+                log.warning("SEFAZ retornou HTTP %s (tentativa %d/%d); tentando novamente.", resp.status_code, tentativa, SEFAZ_MAX_TENTATIVAS)
+                time.sleep(0.8 * tentativa)
+                continue
+            return resp
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.ChunkedEncodingError) as e:
+            ultimo_erro = e
+            log.warning("Queda de conexão com a SEFAZ (tentativa %d/%d): %s", tentativa, SEFAZ_MAX_TENTATIVAS, e)
+            if tentativa < SEFAZ_MAX_TENTATIVAS:
+                time.sleep(0.8 * tentativa)
+        except requests.RequestException as e:
+            raise HTTPException(status_code=502, detail=f"Falha ao acessar a SEFAZ: {e}")
+
+    raise HTTPException(
+        status_code=502,
+        detail=(
+            f"A SEFAZ/RS encerrou a conexão após {SEFAZ_MAX_TENTATIVAS} tentativas. "
+            f"Tente consultar novamente em alguns segundos. ({ultimo_erro})"
+        ),
+    )
+
+
+def baixar_soup(sessao: requests.Session, url: str) -> Tuple[BeautifulSoup, str]:
     """Segue redirecionamentos manualmente, validando CADA destino antes de acessá-lo."""
     atual = (url or "").strip()
     for _ in range(5):
         if not url_sefaz_valida(atual):
             raise HTTPException(status_code=400, detail="URL inválida ou fora dos domínios oficiais da SEFAZ/RS (https).")
-        try:
-            resp = sessao.get(atual, headers=HEADERS_HTTP, timeout=20, allow_redirects=False)
-        except requests.RequestException as e:
-            raise HTTPException(status_code=502, detail=f"Falha ao acessar a SEFAZ: {e}")
+        resp = _get_sefaz_com_retentativa(sessao, atual)
         if resp.is_redirect:
             destino = resp.headers.get("Location")
             if not destino:
@@ -464,7 +511,7 @@ def baixar_soup(sessao: requests.Session, url: str) -> BeautifulSoup:
             resp.raise_for_status()
         except requests.RequestException as e:
             raise HTTPException(status_code=502, detail=f"Falha ao acessar a SEFAZ: {e}")
-        return BeautifulSoup(resp.content, "html.parser")
+        return BeautifulSoup(resp.content, "html.parser"), atual
     raise HTTPException(status_code=502, detail="Redirecionamentos demais ao acessar a SEFAZ.")
 
 
@@ -703,14 +750,14 @@ def listar_categorias():
 
 @app.post("/api/processar-nfce", dependencies=[Depends(exigir_token)])
 def processar_nfce(req: ProcessarRequest):
-    sessao = requests.Session()
-    soup = baixar_soup(sessao, req.url)
-    memoria = memoria_completa(resolver_webhook(req.webhook_url, obrigatorio=False))
+    with requests.Session() as sessao:
+        soup, url_final = baixar_soup(sessao, req.url)
+        memoria = memoria_completa(resolver_webhook(req.webhook_url, obrigatorio=False))
 
-    if not soup.select('tr[id^="Item"], tr[class*="NFCDetalhe_Item"]'):
-        iframe = soup.find("iframe", id="iframeConteudo") or soup.find("iframe")
-        if iframe and iframe.get("src"):
-            soup = baixar_soup(sessao, urljoin(req.url.strip(), iframe["src"]))
+        if not soup.select('tr[id^="Item"], tr[class*="NFCDetalhe_Item"]'):
+            iframe = soup.find("iframe", id="iframeConteudo") or soup.find("iframe")
+            if iframe and iframe.get("src"):
+                soup, _ = baixar_soup(sessao, urljoin(url_final, iframe["src"]))
 
     return {"sucesso": True, "dados_extraidos": parsear_nfce(soup, req.url, memoria)}
 
