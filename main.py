@@ -934,6 +934,8 @@ class LancarRecorrenciaRequest(BaseModel):
     id: str
     mes_referencia: str
     valor: Optional[str] = ""
+    dia_virada: Optional[int] = Field(default=None, ge=1, le=31)
+    dia_vencimento: Optional[int] = Field(default=None, ge=1, le=31)
 
 
 @app.post("/api/salvar-recorrencia", dependencies=[Depends(exigir_token)])
@@ -984,4 +986,8 @@ def lancar_recorrencia(req: LancarRecorrenciaRequest):
         if d is None or d <= 0:
             raise HTTPException(status_code=400, detail="Valor inválido.")
         payload["valor"] = req.valor.strip()
+    if req.dia_virada is not None:
+        payload["dia_virada"] = req.dia_virada
+    if req.dia_vencimento is not None:
+        payload["dia_vencimento"] = req.dia_vencimento
     return chamar_webhook("POST", url, payload)
